@@ -37,16 +37,16 @@ PLIST
 
 if ! security find-certificate -c "$IDENTITY" >/dev/null 2>&1; then  # self-signed, so find-identity -v (trusted only) never lists it
   TMP=$(mktemp -d)
+  trap 'rm -rf "$TMP"' EXIT  # the private key must not linger in /tmp if the import below fails midway
   openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$IDENTITY" \
     -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=critical,codeSigning" \
     -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
   openssl pkcs12 -export -legacy -inkey "$TMP/key.pem" -in "$TMP/cert.pem" -out "$TMP/id.p12" -passout pass:bark 2>/dev/null \
     || openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" -out "$TMP/id.p12" -passout pass:bark
   security import "$TMP/id.p12" -k "$HOME/Library/Keychains/login.keychain-db" -P bark -T /usr/bin/codesign
-  rm -rf "$TMP"
 fi
 # Pin the designated requirement to the bundle id + our certificate. Without this a self-signed identity falls back to a
 # cdhash requirement, every rebuild looks like a new app, and macOS drops the Accessibility grant.
-CERT=$(security find-certificate -c "$IDENTITY" -Z | awk '/SHA-1 hash/{print $3}')
-codesign --force --deep --sign "$CERT" -r="designated => identifier \"co.alex.buddadawg\" and certificate leaf = H\"$CERT\"" "$APP"
+CERT=$(security find-certificate -c "$IDENTITY" -Z | awk '/SHA-1 hash/{print $3; exit}')  # exit: keep CERT single-line if several same-name certs ever match
+codesign --force --sign "$CERT" -r="designated => identifier \"co.alex.buddadawg\" and certificate leaf = H\"$CERT\"" "$APP"
 du -sh "$APP"

@@ -5,12 +5,18 @@ import Carbon
 import ServiceManagement
 
 private let logQueue = DispatchQueue(label: "buddadawg.log")
+/// UTC timestamps with milliseconds, e.g. 2025-11-27T09:52:52.123Z. Used only on logQueue.
+private let logTimestampFormatter: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter
+}()
 /// Appends a timestamped line to ~/Library/Logs/Buddadawg.log (never the transcribed text itself).
 /// Serialised on one queue so concurrent callers can't interleave bytes mid-line.
 func log(_ message: String) {
     logQueue.async {
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Buddadawg.log")
-        let line = "\(Date().formatted(.iso8601)) \(message)\n"
+        let line = "\(logTimestampFormatter.string(from: Date())) \(message)\n"
         if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
         else { try? line.write(to: url, atomically: true, encoding: .utf8) }
     }
@@ -47,7 +53,14 @@ final class App: NSObject, NSApplicationDelegate {
     private var mediaInFlight: Set<Int> = []
     private var mediaResumePending: Set<Int> = []
     private var transcriptionTail: Task<Void, Never>?
-    private var transcriptionInFlight = false
+    /// Counts transcription jobs that are active or still queued behind `transcriptionTail`.
+    /// A count is sufficient because jobs paste strictly in chain order. The small lock keeps
+    /// completion bookkeeping correct when a transcription task finishes off the main thread.
+    private let transcriptionStateLock = NSLock()
+    private var pendingTranscriptionCount = 0
+    private var transcriptionInFlight: Bool {
+        transcriptionStateLock.withLock { pendingTranscriptionCount > 0 }
+    }
     private var sendOnNextPaste = false
     private var lastPastedText: String?
     /// Command Mode (Apple Intelligence): menu-started capture that rewrites the
@@ -135,6 +148,8 @@ final class App: NSObject, NSApplicationDelegate {
                 log("command mode cancelled by another key")
                 stopPartialStreaming()
                 _ = recorder.stop()
+                lastDictationSeconds = .infinity
+                lastDictationPeak = 1
                 commandMode = false
                 hotkey.externalCapture = false
                 pendingCommandSelection = nil
@@ -217,6 +232,9 @@ final class App: NSObject, NSApplicationDelegate {
     private func startCapture() {
         log("fn down (model ready: \(ready), mic: \(AVCaptureDevice.authorizationStatus(for: .audio).rawValue))")
         guard ready else {
+            hotkey.captureStartFailed()
+            smartDictation = false
+            overlay.smart = false
             setStatus("Model still loading…")
             overlay.show(.cancelled)
             return
@@ -225,8 +243,12 @@ final class App: NSObject, NSApplicationDelegate {
             try recorder.start()
             overlay.show(.listening)
         } catch {
+            hotkey.captureStartFailed()
+            smartDictation = false
+            overlay.smart = false
             log("recorder start failed: \(error.localizedDescription)")
             setStatus("Mic error: \(error.localizedDescription)")
+            overlay.show(.cancelled)
             return
         }
         partialEpoch += 1
@@ -401,6 +423,19 @@ final class App: NSObject, NSApplicationDelegate {
                                  epoch: epoch, saveToVault: true, llmCleanup: wasSmart)
     }
 
+    private func noteTranscriptionQueued() {
+        transcriptionStateLock.withLock { pendingTranscriptionCount += 1 }
+    }
+
+    private func noteTranscriptionCompleted() {
+        let underflow = transcriptionStateLock.withLock { () -> Bool in
+            guard pendingTranscriptionCount > 0 else { return true }
+            pendingTranscriptionCount -= 1
+            return false
+        }
+        if underflow { log("transcription bookkeeping underflow") }
+    }
+
     /// Shared transcription → format → paste tail for live dictation and vault
     /// re-transcription, so both get identical ordering, formatting and paste behaviour.
     /// Chains behind `transcriptionTail` so results always paste in request order.
@@ -410,15 +445,23 @@ final class App: NSObject, NSApplicationDelegate {
     func transcribeAndDeliver(audio: [Float], send: Bool, secureInput: Bool, epoch: Int?,
                               saveToVault: Bool, vaultEntry: AudioVault.Entry? = nil,
                               llmCleanup: Bool = false) -> Task<Void, Never> {
-        transcriptionInFlight = true
+        noteTranscriptionQueued()
         let previous = transcriptionTail
         let task = Task { [self] in
+            // Counts both active and queued work, so completion bookkeeping belongs to
+            // the task itself and runs exactly once even if a queued successor exists.
+            defer { self.noteTranscriptionCompleted() }
             _ = await previous?.result
             // A partial decode may still be inside AsrManager when fn releases;
             // AsrManager isn't documented reentrant, so let the partial chain drain
             // first — the final pass is authoritative anyway.
             _ = await partialTail?.result
-            if saveToVault, !secureInput { AudioVault.save(audio) }  // no-op unless the user opted in
+            // Vault writes are synchronous file I/O; keep the same save-before-transcribe
+            // ordering without occupying the caller/main actor. Save failures are swallowed
+            // inside AudioVault and must never affect transcription.
+            if saveToVault, !secureInput {
+                _ = await Task.detached(priority: .utility) { AudioVault.save(audio) }.value
+            }
             let started = Date()
             do {
                 let raw: String
@@ -452,7 +495,6 @@ final class App: NSObject, NSApplicationDelegate {
                 }
                 let finalText = text
                 await MainActor.run { [self] in
-                    transcriptionInFlight = false
                     if let epoch { resumeMedia(epoch: epoch) }
                     let enter = send || sendOnNextPaste || (autoSendEnter && AppRules.allowsSend())
                     sendOnNextPaste = false
@@ -479,7 +521,6 @@ final class App: NSObject, NSApplicationDelegate {
             } catch {
                 log("transcription failed: \(error.localizedDescription)")
                 await MainActor.run { [self] in
-                    transcriptionInFlight = false
                     sendOnNextPaste = false
                     if let epoch { resumeMedia(epoch: epoch) }
                     setStatus("Transcription failed: \(error.localizedDescription)")
@@ -542,14 +583,14 @@ final class App: NSObject, NSApplicationDelegate {
             return
         }
         overlay.show(.transcribing)
-        transcriptionInFlight = true
+        noteTranscriptionQueued()
         let previous = transcriptionTail
         transcriptionTail = Task { [self] in
+            defer { self.noteTranscriptionCompleted() }
             // Same ordering as transcribeAndDeliver: AsrManager isn't documented
             // reentrant, so wait for earlier final and partial decodes to drain.
             _ = await previous?.result
             _ = await partialTail?.result
-            defer { Task { @MainActor in self.transcriptionInFlight = false } }
             do {
                 let sttStart = Date()
                 let raw = try await cleanTranscriber.transcribe(audio)
