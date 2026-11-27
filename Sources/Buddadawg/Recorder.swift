@@ -36,12 +36,22 @@ final class Recorder {
     private var startedAt: Date?
     private var _lastStats = Stats()
     private var _lastHeldSeconds: Double = 0
+    private var _lastVoiceActivityAt: Date?
 
     var isRecording: Bool { stateLock.withLock { _isRecording } }
     /// 0...1, smoothed RMS of the latest buffer; read from the main thread for animation.
     var level: Float { stateLock.withLock { _level } }
     var lastStats: Stats { stateLock.withLock { _lastStats } }
     var lastHeldSeconds: Double { stateLock.withLock { _lastHeldSeconds } }
+
+    /// Whether sound clearly above the adaptive room-noise floor occurred recently.
+    /// Used only for cosmetic partial-preview gating; final transcription still uses all audio.
+    func hasRecentVoiceActivity(within seconds: TimeInterval = 2, now: Date = Date()) -> Bool {
+        stateLock.withLock {
+            guard let lastVoiceActivityAt = _lastVoiceActivityAt else { return false }
+            return now.timeIntervalSince(lastVoiceActivityAt) <= seconds
+        }
+    }
 
     init() {
         // The engine stops itself when the audio route changes; restart it so an in-flight
@@ -84,6 +94,7 @@ final class Recorder {
             acceptingAudio = false
             _lastStats = Stats()
             _lastHeldSeconds = 0
+            _lastVoiceActivityAt = nil
             return activeGeneration
         }
 
@@ -235,6 +246,10 @@ final class Recorder {
             noiseFloor = db < noiseFloor ? noiseFloor + (db - noiseFloor) * 0.3 : noiseFloor + 0.02
             let above = db - (noiseFloor + 6)
             _level = _level * 0.6 + min(max(above / 30, 0), 1) * 0.4
+            // The overlay level is deliberately smoothed, but preview gating needs the
+            // last actual voice-like buffer. Require a clear margin over the adaptive
+            // floor so steady fans/hum do not count as speech.
+            if above > 4 { _lastVoiceActivityAt = Date() }
             samples.append(contentsOf: chunk)
             stats.buffers += 1
             stats.samples += chunk.count

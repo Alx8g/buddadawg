@@ -73,7 +73,7 @@ final class App: NSObject, NSApplicationDelegate {
     /// speaks so the pass overlaps nothing.
     private var smartDictation = false
     /// Streaming preview: while a normal dictation records, re-decode the in-progress
-    /// audio every ~1.8 s and show the partial text in PartialHUD. Cosmetic only —
+    /// audio several times a second and show the newest words in PartialHUD. Cosmetic only —
     /// finish() still runs the authoritative final transcription. Decodes chain
     /// serially and skip while the final pass is running.
     let partialHUD = PartialHUD()
@@ -268,13 +268,14 @@ final class App: NSObject, NSApplicationDelegate {
         startPartialStreaming()
     }
 
-    /// Kicks the ~1.8 s partial-decode cadence for the current recording. Re-armed on
+    /// Kicks the sub-second partial-decode cadence for the current recording. Re-armed on
     /// every capture start; stopped by stopPartialStreaming on finish/cancel.
     private func startPartialStreaming() {
         stopPartialStreaming()
-        partialTimer = Timer.scheduledTimer(withTimeInterval: 1.8, repeats: true) { [weak self] _ in
+        partialTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
             self?.partialTick()
         }
+        partialTimer?.tolerance = 0.05
     }
 
     private func stopPartialStreaming() {
@@ -293,19 +294,34 @@ final class App: NSObject, NSApplicationDelegate {
               !partialBusy, let transcriber = cleanTranscriber else { return }
         let epoch = partialEpoch
         let audio = recorder.snapshot()
-        guard audio.count > 24000 else { return }  // under ~1.5 s: nothing worth decoding
+        guard audio.count > 4800 else { return }  // under ~0.3 s: nothing worth decoding
         partialBusy = true
+        // The HUD only displays the newest few words, so re-decoding the whole dictation
+        // would make preview latency and cost grow with recording length for no visual benefit.
+        // A rolling seven-second tail keeps the preview cheap and constant-latency; the final
+        // transcription still uses the complete capture.
+        let previewAudio = Array(audio.suffix(min(audio.count, 112_000)))
         let previous = partialTail
         partialTail = Task { [self] in
             _ = await previous?.result
             defer { Task { @MainActor in self.partialBusy = false } }
             do {
-                let raw = try await transcriber.transcribe(audio)
+                let decodeStart = Date()
+                let result = try await transcriber.transcribeDetailed(previewAudio)
+                let raw = result.text
+                let decodeMilliseconds = Date().timeIntervalSince(decodeStart) * 1000
+                if decodeMilliseconds > 350 {
+                    log("partial decode slow: \(Int(decodeMilliseconds)) ms for a \(previewAudio.count / 16000)s preview window")
+                }
                 let text = DictationFormatter.format(Dictionary.apply(raw))
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 await MainActor.run { [self] in
-                    guard epoch == partialEpoch, recorder.isRecording else { return }
-                    partialHUD.show(text)
+                    guard epoch == partialEpoch, recorder.isRecording, !text.isEmpty else { return }
+                    partialHUD.show(
+                        text,
+                        confidence: result.confidence,
+                        hasRecentVoiceActivity: recorder.hasRecentVoiceActivity(within: 2)
+                    )
                 }
             } catch {
                 // Partial decodes are best-effort; a failure just means no preview update.
