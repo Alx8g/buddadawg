@@ -148,9 +148,19 @@ final class Recorder {
         }
     }
 
-    /// Copy of everything captured so far — for the streaming partial decode.
-    /// Called off the audio thread; the copy is O(n) but dictations are short enough
-    /// that a ~2 MB snapshot every couple of seconds is nothing.
+    /// Copies only the trailing `maxSamples` captured so far, avoiding multi-megabyte
+    /// full-buffer copies during long dictations while the live preview HUD only needs
+    /// the newest few seconds.
+    func tailSnapshot(maxSamples: Int) -> (samples: [Float], totalSamples: Int) {
+        let published = stateLock.withLock { samples }
+        let total = published.count
+        guard total > 0, maxSamples > 0 else { return ([], total) }
+        let count = min(total, maxSamples)
+        let start = total - count
+        return (published.withUnsafeBufferPointer { Array($0[start..<total]) }, total)
+    }
+
+    /// Copy of everything captured so far — for callers that need the complete capture.
     func snapshot() -> [Float] {
         // Publishing the array value under the lock is O(1). Force the element copy here,
         // outside the critical section; copy-on-write keeps that published value immutable

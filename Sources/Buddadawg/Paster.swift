@@ -1,4 +1,5 @@
 import AppKit
+import BarkCore
 
 /// Pastes text at the cursor via the clipboard and Cmd-V. The text stays on the clipboard
 /// afterwards by design: if the paste landed in the wrong place, a manual Cmd-V puts it
@@ -94,16 +95,35 @@ enum Dictionary {
         catch { return false }
     }
 
-    static func apply(_ text: String) -> String {
-        guard let lines = try? String(contentsOf: file, encoding: .utf8) else { return text }
-        var out = text
-        for line in lines.split(separator: "\n") where !line.hasPrefix("#") {
-            let parts = line.components(separatedBy: "=>").map { $0.trimmingCharacters(in: .whitespaces) }
-            guard parts.count == 2, !parts[0].isEmpty else { continue }
-            let pattern = "\\b" + NSRegularExpression.escapedPattern(for: parts[0]) + "\\b"
-            out = out.replacingOccurrences(of: pattern, with: NSRegularExpression.escapedTemplate(for: parts[1]),
-                                           options: [.regularExpression, .caseInsensitive])
+    private struct CacheKey: Equatable {
+        let modified: Date?
+        let size: Int?
+    }
+    private static let cacheLock = NSLock()
+    private static var cachedKey: CacheKey?
+    private static var cachedCompiled = DictionaryMatcher.Compiled.empty
+
+    private static func compiledDictionary() -> DictionaryMatcher.Compiled {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
+        let key = CacheKey(
+            modified: attrs?[.modificationDate] as? Date,
+            size: (attrs?[.size] as? NSNumber)?.intValue
+        )
+        return cacheLock.withLock {
+            if let cachedKey, cachedKey == key { return cachedCompiled }
+            guard let raw = try? String(contentsOf: file, encoding: .utf8) else {
+                cachedKey = key
+                cachedCompiled = .empty
+                return .empty
+            }
+            let compiled = DictionaryMatcher.compile(DictionaryMatcher.parse(raw))
+            cachedKey = key
+            cachedCompiled = compiled
+            return compiled
         }
-        return out
+    }
+
+    static func apply(_ text: String) -> String {
+        DictionaryMatcher.apply(text, compiled: compiledDictionary())
     }
 }

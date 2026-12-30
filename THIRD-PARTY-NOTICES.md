@@ -26,9 +26,9 @@ until Conway Research clarifies — see `docs/oss-release-plan.md` §1.1.
 
 ## Apple frameworks
 
-AppKit, AVFoundation, Core ML, Core Audio HAL, MediaRemote (private SPI,
-accessed dynamically), and Foundation Models are Apple system frameworks
-used under the macOS SDK license.
+AppKit, AVFoundation, Core ML, Core Audio HAL, and MediaRemote (private SPI,
+accessed dynamically) are Apple system frameworks used under the macOS SDK
+license.
 
 ## ffmpeg / misc
 

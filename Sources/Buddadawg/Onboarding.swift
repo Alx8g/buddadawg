@@ -163,10 +163,7 @@ final class Onboarding: NSObject {
         stack.addArrangedSubview(gestureRow("Tap fn again", " — stop: clean up, paste, and send (Enter)."))
         stack.addArrangedSubview(gestureRow("Hold fn", " — push-to-talk: hold, talk, release to finish."))
         stack.addArrangedSubview(gestureRow("Double-tap fn while recording", " — stop and send, same as tap-again with Auto-Send on."))
-        stack.addArrangedSubview(gestureRow("fn + Control together", " — Smart Dictation: an on-device LLM cleans up the transcript."))
-        stack.addArrangedSubview(gestureRow("Triple-tap fn", " — Smart Dictation fallback when the chord feels awkward."))
         stack.addArrangedSubview(gestureRow("Say “snippet <name>”", " — paste a canned snippet you defined."))
-        stack.addArrangedSubview(gestureRow("Menu → Command Selection…", " — rewrite the text you have selected."))
 
         stack.addArrangedSubview(spacer(6))
         let tryIt = body("Try it now: tap fn and say something — the text pastes where your cursor is.", secondary: true)

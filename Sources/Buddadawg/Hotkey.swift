@@ -29,32 +29,12 @@ import Foundation
 /// - Buddadawg's own synthetic keystrokes are tagged and ignored here.
 final class Hotkey {
     var onStart: () -> Void = {}
-    /// Three rapid fn taps while idle: tap1+tap2 form a micro-dictation, tap3 lands
-    /// here instead of onStart. The hotkey has already armed this press as the
-    /// recording starter (presses=1, active=true), so the callback MUST begin a
-    /// capture — the App decides whether it's Smart Dictation or plain dictation.
-    var onTripleTap: () -> Void = {}
-    /// fn+Control chord while idle: explicit Smart Dictation. No tap counting, no
-    /// veto — the modifier makes intent unambiguous. Same contract as onTripleTap:
-    /// the press is already armed as the recording starter, so a capture MUST begin.
-    var onChord: () -> Void = {}
-    /// fn went down FIRST and Control joined while fn is still physically held —
-    /// the in-flight dictation converts to Smart Dictation. Recording already runs,
-    /// so this only flags intent; no new capture starts.
-    var onChordEngaged: () -> Void = {}
     var onFinish: (Bool) -> Void = { _ in }  // send = the finishing gesture was a double-tap
     var onCancel: () -> Void = {}
 
     var autoSend: Bool {
         get { gesture.autoSend }
         set { gesture.autoSend = newValue }
-    }
-    /// Command Mode: the App started a capture itself (menu item, not fn). While true,
-    /// the next fn press arms a finish instead of starting a new dictation — fnDown marks
-    /// the press as a stop-press and fnUp reports it through onFinish like a normal tap.
-    var externalCapture: Bool {
-        get { gesture.externalCapture }
-        set { gesture.externalCapture = newValue }
     }
     var active: Bool { gesture.active }
 
@@ -66,13 +46,21 @@ final class Hotkey {
     private var pendingFinish: DispatchWorkItem?
 
     // The release monitor is deliberately independent of the main runloop. Its state is
-    // owned on the main thread except for the generation/report flag pair, which are
+    // owned on the main thread except for the generation/report fields, which are
     // protected by pressMonitorLock because the timer fires on a global queue.
     private var pressPollSource: DispatchSourceTimer?
     private let pressMonitorLock = NSLock()
     private var pressMonitorGeneration: UInt64 = 0
     private var pressMonitorReported = true
+    private var pressMonitorSawPhysicalDown = false
+    private var pressMonitorStartedAt = Date.distantPast
+    private var pressMonitorDownAt = Date.distantPast
     private var pressMonitorReportedUpAt: Date?
+
+    // Tracks which dispatched capture start owns `captureStartFailed()`, so an async
+    // failure callback can never abort a newer gesture.
+    private var captureGeneration: UInt64 = 0
+    private var activeCaptureGeneration: UInt64 = 0
 
     // Event-stream evidence, all in CGEvent uptime converted to the same Date scale as
     // monotonicNow(). These timestamps are input facts; they must not be overwritten by
@@ -86,11 +74,15 @@ final class Hotkey {
     private var lastGlobeTapAt = Date.distantPast
 
     private static let fnKeycode: Int64 = 63
-    private static let controlKeycode: Int64 = 59
     private static let globeKeycode: Int64 = 179  // keyDown macOS synthesises for a short fn/Globe tap; long holds never emit it
     static let syntheticUserData: Int64 = 0x4244_4157  // "BDAW"
 
     private static let pressPollMilliseconds = 10
+    /// Minimum time to wait before treating an never-observed `fnHeld() == true` as a
+    /// missed quick-tap release. WindowServer can take a few milliseconds after a
+    /// head-insert tap callback returns to commit `fn` into `.combinedSessionState`;
+    /// 60 ms outlasts that commit delay while staying far below `tapMax` (450 ms).
+    private static let watchdogUnseenDownGrace: TimeInterval = 0.06
     /// A down-like flagsChanged observed after physical fn is already up is inherently
     /// ambiguous: it may be the system's duplicate release artifact, or a real very quick
     /// tap whose down edge arrived late. The duplicate is generated with the release, so
@@ -117,7 +109,14 @@ final class Hotkey {
     }
 
     private static func eventDate(_ event: CGEvent) -> Date {
-        dateAtSystemUptime(TimeInterval(event.timestamp) / 1_000_000_000)
+        let now = monotonicNow()
+        guard event.timestamp > 0 else { return now }
+        let candidate = dateAtSystemUptime(TimeInterval(event.timestamp) / 1_000_000_000)
+        // Guard against clock-domain drift across macOS sleep/wake or bogus timestamps:
+        // a live tap event is never seconds away from monotonicNow().
+        let skew = now.timeIntervalSince(candidate)
+        guard skew >= -0.25, skew <= 2.0 else { return now }
+        return candidate
     }
 
     private static func milliseconds(_ interval: TimeInterval) -> Int {
@@ -149,6 +148,7 @@ final class Hotkey {
     /// physical-release monitor while preserving tap rhythm inside HotkeyGesture. Call on
     /// the main thread from the same callback path that refused the capture.
     func captureStartFailed() {
+        guard gesture.active, activeCaptureGeneration == captureGeneration else { return }
         log("capture start failed; clearing hotkey gesture state")
         mutateGesture {
             $0.abortCapture()
@@ -176,7 +176,7 @@ final class Hotkey {
         case .keyDown where keycode == Self.globeKeycode:
             // macOS emits this synthetic Globe keyDown when a short hardware fn tap is
             // released. It is never "another key" for cancellation purposes.
-            handleGlobeKeyDown(at: eventAt, controlHeld: event.flags.contains(.maskControl))
+            handleGlobeKeyDown(at: eventAt)
         case .keyDown where keycode == Self.fnKeycode:
             break  // fn itself is not "another key"
         case .keyDown where active && gesture.fnIsDown:
@@ -187,66 +187,29 @@ final class Hotkey {
             mutateGesture { $0.cancelKey() }
         case .flagsChanged where keycode == Self.fnKeycode:
             handleFnFlagsChanged(event, at: eventAt)
-        case .flagsChanged where keycode == Self.controlKeycode:
-            // flagsChanged fires on press AND release; maskControl marks the press.
-            if event.flags.contains(.maskControl) {
-                mutateGesture { $0.controlDown(at: eventAt) }
-            } else {
-                mutateGesture { $0.controlUp(at: eventAt); return [] }
-            }
         default:
             break
         }
     }
 
-    private enum FnEventTransition {
-        case down
-        case up
-        case phantomDown
-    }
-
-    /// Interpret a flagsChanged edge defensively. While a press is logically down the
-    /// direct physical key state is authoritative: any event observed while fn is still
-    /// physically down cannot be its release, while an event observed after physical-up
-    /// means the logical press is over even if the event's flag bits are stale. When idle,
-    /// a physical down always wins over missing flags. A down-like event observed while
-    /// the key is already up is ambiguous; suppress only the narrow post-release window
-    /// that matches macOS's phantom duplicate-down artifact. Outside that window it is
-    /// accepted as a real very-quick tap so systems that never emit keyDown 179 still work.
-    private func interpretFnEvent(_ event: CGEvent, at eventAt: Date)
-        -> (transition: FnEventTransition, flaggedDown: Bool, physicallyDown: Bool)
-    {
+    private func handleFnFlagsChanged(_ event: CGEvent, at eventAt: Date) {
         let flaggedDown = event.flags.contains(.maskSecondaryFn)
         let physicallyDown = Self.fnHeld()
-        if gesture.fnIsDown {
-            return (physicallyDown ? .down : .up, flaggedDown, physicallyDown)
-        }
-        if physicallyDown { return (.down, flaggedDown, physicallyDown) }
-        guard flaggedDown else { return (.up, flaggedDown, physicallyDown) }
-        if eventAt.timeIntervalSince(lastFnUpAt) < Self.phantomDuplicateDownWindow {
-            return (.phantomDown, flaggedDown, physicallyDown)
-        }
-        return (.down, flaggedDown, physicallyDown)
-    }
-
-    private func handleFnFlagsChanged(_ event: CGEvent, at eventAt: Date) {
-        let reading = interpretFnEvent(event, at: eventAt)
-        let eventLag = Self.milliseconds(Self.monotonicNow().timeIntervalSince(eventAt))
-        switch reading.transition {
+        let sinceUp = eventAt.timeIntervalSince(lastFnUpAt)
+        let transition = FnEventInterpreter.interpret(
+            flaggedDown: flaggedDown,
+            physicallyDown: physicallyDown,
+            logicalFnIsDown: gesture.fnIsDown,
+            sinceLastFnUp: sinceUp,
+            phantomDuplicateDownWindow: Self.phantomDuplicateDownWindow
+        )
+        switch transition {
         case .phantomDown:
-            let sinceUp = Self.milliseconds(eventAt.timeIntervalSince(lastFnUpAt))
-            log("suppressed phantom duplicate fn down (\(sinceUp) ms after fn up, event lag \(eventLag) ms)")
+            let eventLag = Self.milliseconds(Self.monotonicNow().timeIntervalSince(eventAt))
+            log("suppressed phantom duplicate fn down (\(Self.milliseconds(sinceUp)) ms after fn up, event lag \(eventLag) ms)")
         case .down:
-            if !reading.flaggedDown {
-                log("fn flagsChanged missing the Fn flag; physical key state is down (event lag \(eventLag) ms)")
-            } else if !reading.physicallyDown {
-                log("accepted late fn down edge with physical key already up (event lag \(eventLag) ms)")
-            }
-            fnDown(at: eventAt, controlHeld: event.flags.contains(.maskControl))
+            fnDown(at: eventAt)
         case .up:
-            if reading.flaggedDown {
-                log("fn flagsChanged kept the Fn flag on release; physical key state is up (event lag \(eventLag) ms)")
-            }
             fnUp(at: eventAt)
         }
     }
@@ -262,7 +225,7 @@ final class Hotkey {
     /// hold that never emits a Globe event cannot stale-match a later tap: by the time the
     /// hold and even an immediate following short tap have both ended, that down is older
     /// than tapMax.
-    private func handleGlobeKeyDown(at eventAt: Date, controlHeld: Bool) {
+    private func handleGlobeKeyDown(at eventAt: Date) {
         if lastGlobeTapAt != .distantPast,
            abs(eventAt.timeIntervalSince(lastGlobeTapAt)) < Self.globeReleaseCorrelationWindow {
             return  // duplicate delivery of the same synthetic tap event
@@ -312,26 +275,33 @@ final class Hotkey {
         lastFnUpWasUnmatched = false
         lastGlobeTapAt = eventAt
         mutateGesture {
-            var actions = $0.fnDown(at: eventAt, controlHeld: controlHeld)
+            var actions = $0.fnDown(at: eventAt)
             actions.append(contentsOf: $0.fnUp(at: eventAt))
             return actions
         }
     }
 
-    private func fnDown(at eventAt: Date, controlHeld: Bool) {
+    private func fnDown(at eventAt: Date) {
         // A duplicate down while logically down is not a new press and must not replace
         // the original down timestamp used for Globe-tap correlation.
         if !gesture.fnIsDown {
             lastAcceptedFnDownAt = eventAt
             acceptedFnDownAwaitingUp = true
         }
-        mutateGesture { $0.fnDown(at: eventAt, controlHeld: controlHeld) }
+        mutateGesture { $0.fnDown(at: eventAt) }
     }
 
     private func fnUp(at eventAt: Date) {
         let matchedObservedDown = acceptedFnDownAwaitingUp
-        lastFnUpAt = eventAt
-        lastFnUpWasUnmatched = !matchedObservedDown
+        // If the watchdog already reconciled this same physical release moments ago,
+        // keep it accounted for so the trailing Globe keyDown doesn't treat it as unmatched.
+        let alreadyReconciled = !matchedObservedDown
+            && !lastFnUpWasUnmatched
+            && abs(eventAt.timeIntervalSince(lastFnUpAt)) <= Self.globeReleaseCorrelationWindow
+        if !alreadyReconciled {
+            lastFnUpAt = eventAt
+            lastFnUpWasUnmatched = !matchedObservedDown
+        }
         acceptedFnDownAwaitingUp = false
         mutateGesture { $0.fnUp(at: eventAt) }
     }
@@ -383,19 +353,29 @@ final class Hotkey {
 
     private func mutateGesture(_ body: (inout HotkeyGesture) -> [HotkeyAction]) {
         let actions = body(&gesture)
-        // Monitor/timer state is synchronized before invoking callbacks. In particular,
-        // the 100 Hz release monitor is already running before onStart can block the
-        // main thread in recorder/model startup.
+        // Monitor/timer state is synchronized immediately; callbacks are dispatched on
+        // the next main-queue turn so the CGEventTap returns to WindowServer without
+        // blocking on AVAudioEngine setup (avoiding tap timeouts and stale keyState).
         syncPressMonitor()
         syncPendingFinishTimer()
+        guard !actions.isEmpty else { return }
+        var dispatched: [(HotkeyAction, UInt64)] = []
         for action in actions {
-            switch action {
-            case .start: onStart()
-            case .tripleTap: onTripleTap()
-            case .chord: onChord()
-            case .chordEngaged: onChordEngaged()
-            case .finish(let send): onFinish(send)
-            case .cancel: onCancel()
+            if case .start = action { captureGeneration &+= 1 }
+            dispatched.append((action, captureGeneration))
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            for (action, generation) in dispatched {
+                switch action {
+                case .start:
+                    self.activeCaptureGeneration = generation
+                    self.onStart()
+                case .finish(let send):
+                    self.onFinish(send)
+                case .cancel:
+                    self.onCancel()
+                }
             }
         }
     }
@@ -406,16 +386,22 @@ final class Hotkey {
     private func syncPressMonitor() {
         if gesture.fnIsDown {
             guard pressPollSource == nil else { return }
+            let now = Self.monotonicNow()
+            let downAt = lastAcceptedFnDownAt != .distantPast ? lastAcceptedFnDownAt : now
+            let alreadyHeld = Self.fnHeld()
             pressMonitorLock.lock()
             pressMonitorGeneration &+= 1
             let generation = pressMonitorGeneration
             pressMonitorReported = false
+            pressMonitorSawPhysicalDown = alreadyHeld
+            pressMonitorStartedAt = now
+            pressMonitorDownAt = downAt
             pressMonitorReportedUpAt = nil
             pressMonitorLock.unlock()
 
             let source = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
             source.schedule(
-                deadline: .now() + .milliseconds(2),
+                deadline: .now() + .milliseconds(Self.pressPollMilliseconds),
                 repeating: .milliseconds(Self.pressPollMilliseconds),
                 leeway: .milliseconds(1)
             )
@@ -433,6 +419,7 @@ final class Hotkey {
         pressMonitorLock.lock()
         pressMonitorGeneration &+= 1
         pressMonitorReported = true
+        pressMonitorSawPhysicalDown = false
         pressMonitorReportedUpAt = nil
         pressMonitorLock.unlock()
         pressPollSource?.cancel()
@@ -440,20 +427,31 @@ final class Hotkey {
     }
 
     private func pressMonitorTick(generation: UInt64) {
-        pressMonitorLock.lock()
-        let live = generation == pressMonitorGeneration && !pressMonitorReported
-        pressMonitorLock.unlock()
-        guard live else { return }
-        guard !Self.fnHeld() else { return }
-
-        // This is the important timestamp: the first time any thread observed physical-up.
-        // It is intentionally captured here, not when the main thread later handles the
-        // reconciliation block.
-        let upAt = Self.monotonicNow()
+        let now = Self.monotonicNow()
+        let held = Self.fnHeld()
         pressMonitorLock.lock()
         guard generation == pressMonitorGeneration, !pressMonitorReported else {
             pressMonitorLock.unlock()
             return
+        }
+        if held {
+            pressMonitorSawPhysicalDown = true
+            pressMonitorLock.unlock()
+            return
+        }
+        // Wait through a brief grace window if keyState hasn't flipped to true yet:
+        // WindowServer commits fn-down to combinedSessionState right after the event tap
+        // returns. Once we have seen physical-down (or grace expires on an ultra-short tap
+        // whose release event was dropped), report the physical-up edge.
+        let upAt: Date
+        if pressMonitorSawPhysicalDown {
+            upAt = now
+        } else {
+            guard now.timeIntervalSince(pressMonitorStartedAt) >= Self.watchdogUnseenDownGrace else {
+                pressMonitorLock.unlock()
+                return
+            }
+            upAt = min(now, pressMonitorDownAt.addingTimeInterval(0.02))
         }
         pressMonitorReported = true
         pressMonitorReportedUpAt = upAt

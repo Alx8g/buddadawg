@@ -5,11 +5,40 @@ import Foundation
 /// be tested without synthetic CGEvents or wall-clock sleeps.
 public enum HotkeyAction: Equatable {
     case start
-    case tripleTap
-    case chord
-    case chordEngaged
-    case finish(Bool)  // send = the finishing gesture was a double-tap / auto-send
+    case finish(Bool)  // explicitSend = user explicitly double-tapped to send (overrides app-rules)
     case cancel
+}
+
+/// Classification of a macOS `flagsChanged` event for keycode 63 (fn/Globe).
+public enum FnEventTransition: Equatable, Sendable {
+    case down
+    case up
+    case phantomDown
+}
+
+/// Pure interpretation of a macOS `flagsChanged` event for keycode 63 (fn/Globe).
+///
+/// Inside a session `CGEventTap` callback, `CGEventSource.keyState(.combinedSessionState, ...)`
+/// often still reflects the pre-event state because WindowServer has not yet committed the
+/// event. The `CGEvent`'s own `maskSecondaryFn` flag is therefore authoritative:
+/// - `flaggedDown == false` is ALWAYS `.up` (pressing fn never emits a clear Fn flag).
+/// - `flaggedDown == true` is `.down`, except within `phantomDuplicateDownWindow` of a
+///   recent release while no press is active and the physical key is already up (suppressing
+///   macOS's duplicate-down release artifact).
+public enum FnEventInterpreter {
+    public static func interpret(
+        flaggedDown: Bool,
+        physicallyDown: Bool,
+        logicalFnIsDown: Bool,
+        sinceLastFnUp: TimeInterval,
+        phantomDuplicateDownWindow: TimeInterval = 0.06
+    ) -> FnEventTransition {
+        guard flaggedDown else { return .up }
+        if !logicalFnIsDown, !physicallyDown, sinceLastFnUp >= 0, sinceLastFnUp < phantomDuplicateDownWindow {
+            return .phantomDown
+        }
+        return .down
+    }
 }
 
 /// Pure tap/hold gesture logic for the fn key.
@@ -21,7 +50,6 @@ public enum HotkeyAction: Equatable {
 /// physical-up timestamp, a quick tap remains a tap and a long hold remains push-to-talk.
 public struct HotkeyGesture {
     public var autoSend = false
-    public var externalCapture = false
     public private(set) var active = false
 
     private var pressDownAt: Date?        // non-nil while a press is logically down
@@ -31,9 +59,6 @@ public struct HotkeyGesture {
     private var pendingFinishSend = false
     public private(set) var pendingFinishDue: Date?
     private var lastUpAt: Date?
-    private var tapUps: [Date] = []       // recent quick fn releases — the triple-tap rhythm signal
-    private var lastControlUpAt: Date?    // fn+Control chord: control tapped just before fn counts too
-    private var lastTripleAt = Date.distantPast
     private var suppressUntil: Date?      // autoSend: swallow presses briefly after a finish
 
     public let tapMax: TimeInterval
@@ -51,20 +76,10 @@ public struct HotkeyGesture {
     /// flags incorrectly still contain the Fn bit — are ignored while a press is down.
     /// A genuine second press can only exist after the first press has been released.
     @discardableResult
-    public mutating func fnDown(at now: Date, controlHeld: Bool) -> [HotkeyAction] {
+    public mutating func fnDown(at now: Date) -> [HotkeyAction] {
         guard pressDownAt == nil else { return [] }
 
-        // Gesture evaluation must happen BEFORE the autoSend suppression: gesture
-        // presses land inside the suppress window and would otherwise be swallowed.
-        // fn+Control is the explicit chord; three quick taps is the inferred gesture.
-        let chord = !active && (controlHeld
-            || lastControlUpAt.map { now.timeIntervalSince($0) < 0.3 } ?? false)
-        var tripleCandidate = false
-        if !active, !chord {
-            tapUps = tapUps.filter { now.timeIntervalSince($0) < 1.6 }
-            tripleCandidate = tapUps.count >= 2 && now.timeIntervalSince(lastTripleAt) > 1.5
-        }
-        if !chord, !tripleCandidate, let until = suppressUntil {
+        if !active, let until = suppressUntil {
             if now < until { return [] }  // autoSend cooldown: swallow the stray second tap
             suppressUntil = nil
         }
@@ -73,29 +88,10 @@ public struct HotkeyGesture {
         pendingFinishDue = nil
         pressDownAt = now
         pressWasDoubleTap = lastUpAt.map { now.timeIntervalSince($0) < doubleTapWindow } ?? false
-        if !active, externalCapture {
-            // Command Mode stop tap: behave like a second press so fnUp finishes,
-            // but don't fire onStart — the App already started this capture.
-            presses = 2
-            active = true
-            return []
-        }
         if active {
             presses += 1
             if hadPendingFinish { awaitingSecondTap = true }
             return []
-        }
-        if chord {
-            presses = 1
-            active = true
-            return [.chord]
-        }
-        if tripleCandidate {
-            tapUps.removeAll()
-            lastTripleAt = now
-            presses = 1
-            active = true
-            return [.tripleTap]
         }
         presses = 1
         active = true
@@ -131,7 +127,6 @@ public struct HotkeyGesture {
         pressDownAt = nil
         lastUpAt = now
         let held = max(0, now.timeIntervalSince(downAt))
-        if held < 0.6 { tapUps.append(now) }  // taps only — holds aren't gesture taps
         if awaitingSecondTap {
             awaitingSecondTap = false
             return finishNow(send: held < tapMax, at: now)
@@ -144,11 +139,11 @@ public struct HotkeyGesture {
         }
         // A later press: long hold = plain stop; short tap = stop candidate, deferred so a
         // confirming tap (double-tap) can still turn it into paste+Enter — unless autoSend,
-        // where every stop sends and there is nothing to wait for.
+        // where every stop finishes immediately and App decides Enter via autoSend + AppRules.
         if held >= tapMax {
             return finishNow(send: false, at: now)
         } else if autoSend {
-            return finishNow(send: true, at: now)
+            return finishNow(send: false, at: now)
         } else {
             pendingFinishSend = pressWasDoubleTap
             pendingFinishDue = now.addingTimeInterval(doubleTapWindow)
@@ -168,10 +163,7 @@ public struct HotkeyGesture {
 
     /// Abandons the in-flight capture gesture after the app refused or failed to start
     /// the corresponding capture. This clears active/press/deferred-finish state, but
-    /// deliberately preserves tap rhythm (`tapUps`, `lastUpAt`, Control timing, and the
-    /// autoSend cooldown). Those are input-history facts, not capture ownership, and
-    /// erasing them would make a subsequent fast triple tap or double tap depend on
-    /// whether the recorder happened to be ready.
+    /// deliberately preserves input timing history (`lastUpAt` and the autoSend cooldown).
     public mutating func abortCapture() {
         clearPressState()
     }
@@ -183,19 +175,6 @@ public struct HotkeyGesture {
         guard active, pressDownAt != nil else { return [] }
         clearPressState()
         return [.cancel]
-    }
-
-    /// Control joined while fn is held (or just after a quick fn release): the in-flight
-    /// dictation converts to Smart Dictation. Chord-start is decided in fnDown instead.
-    @discardableResult
-    public mutating func controlDown(at now: Date) -> [HotkeyAction] {
-        let fnRecent = pressDownAt != nil
-            || lastUpAt.map { now.timeIntervalSince($0) < 0.3 } ?? false
-        return active && fnRecent ? [.chordEngaged] : []
-    }
-
-    public mutating func controlUp(at now: Date) {
-        lastControlUpAt = now
     }
 
     private mutating func finishNow(send: Bool, at now: Date) -> [HotkeyAction] {

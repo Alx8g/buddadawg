@@ -81,6 +81,17 @@ import Testing
     #expect(DictationFormatter.format("Save the file. Then run 12 tests at 3:45 pm.") == "Save the file. Then run 12 tests at 3:45 pm.")
 }
 
+@Test func allCapsLongUtteranceNormalizesToSentenceCase() {
+    let shouting = "ONE INTERESTING THING I'D LOVE TO HAVE IS THE USAGE LIMITS. I CAN'T SEE THEM HERE."
+    #expect(DictationFormatter.format(shouting) == "One interesting thing I'd love to have is the usage limits. I can't see them here.")
+}
+
+@Test func shortAcronymsAndMixedCaseStayUntouchedByAllCapsGuard() {
+    #expect(DictationFormatter.normalizeAllCaps("SSH") == "SSH")
+    #expect(DictationFormatter.normalizeAllCaps("OK GO NOW") == "OK GO NOW")
+    #expect(DictationFormatter.normalizeAllCaps("Check the API and UI in T3 Code") == "Check the API and UI in T3 Code")
+}
+
 @Test func encodedLength() {
     #expect(Transcriber.encodedLength(801) == 101)
     #expect(Transcriber.encodedLength(1501) == 188)

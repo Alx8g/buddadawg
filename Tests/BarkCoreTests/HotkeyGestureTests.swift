@@ -7,7 +7,7 @@ private func at(_ seconds: TimeInterval) -> Date { gestureEpoch.addingTimeInterv
 
 @Test func quickStarterTapKeepsRecordingAfterRelease() {
     var gesture = HotkeyGesture(autoSend: true)
-    #expect(gesture.fnDown(at: at(0), controlHeld: false) == [.start])
+    #expect(gesture.fnDown(at: at(0)) == [.start])
     #expect(gesture.fnUp(at: at(0.12)) == [])
     #expect(gesture.active)
     #expect(!gesture.fnIsDown)
@@ -18,36 +18,39 @@ private func at(_ seconds: TimeInterval) -> Date { gestureEpoch.addingTimeInterv
     // set, looking like another down. It must not increment the press count; when the
     // physical release is reconciled, a short first tap still means "keep recording".
     var gesture = HotkeyGesture(autoSend: true)
-    #expect(gesture.fnDown(at: at(0), controlHeld: false) == [.start])
-    #expect(gesture.fnDown(at: at(0.11), controlHeld: false) == [])
+    #expect(gesture.fnDown(at: at(0)) == [.start])
+    #expect(gesture.fnDown(at: at(0.11)) == [])
     #expect(gesture.fnUp(at: at(0.16)) == [])
     #expect(gesture.active)
 
-    #expect(gesture.fnDown(at: at(1.0), controlHeld: false) == [])
-    #expect(gesture.fnUp(at: at(1.1)) == [.finish(true)])
+    #expect(gesture.fnDown(at: at(1.0)) == [])
+    #expect(gesture.fnUp(at: at(1.1)) == [.finish(false)])
     #expect(!gesture.active)
 }
 
 @Test func longFirstPressIsPushToTalk() {
     var gesture = HotkeyGesture(autoSend: true)
-    #expect(gesture.fnDown(at: at(0), controlHeld: false) == [.start])
+    #expect(gesture.fnDown(at: at(0)) == [.start])
     #expect(gesture.fnUp(at: at(0.6)) == [.finish(false)])
     #expect(!gesture.active)
 }
 
-@Test func tapThenTapStopsAndSendsWithAutoSend() {
+@Test func tapThenTapStopsImmediatelyWithAutoSendSoAppRulesCanDecideEnter() {
+    // With autoSend on, a single stop-tap finishes immediately without double-tap deferral
+    // and reports explicitSend=false so AppRules.allowsSend() governs automatic Enter
+    // (and quiet dictations aren't mistaken for an explicit silent double-tap send).
     var gesture = HotkeyGesture(autoSend: true)
-    _ = gesture.fnDown(at: at(0), controlHeld: false)
+    _ = gesture.fnDown(at: at(0))
     _ = gesture.fnUp(at: at(0.1))
-    #expect(gesture.fnDown(at: at(1), controlHeld: false) == [])
-    #expect(gesture.fnUp(at: at(1.1)) == [.finish(true)])
+    #expect(gesture.fnDown(at: at(1)) == [])
+    #expect(gesture.fnUp(at: at(1.1)) == [.finish(false)])
 }
 
 @Test func deferredStopCanExpireAsPlainPaste() {
     var gesture = HotkeyGesture(autoSend: false, doubleTapWindow: 0.5)
-    _ = gesture.fnDown(at: at(0), controlHeld: false)
+    _ = gesture.fnDown(at: at(0))
     _ = gesture.fnUp(at: at(0.1))
-    _ = gesture.fnDown(at: at(1), controlHeld: false)
+    _ = gesture.fnDown(at: at(1))
     #expect(gesture.fnUp(at: at(1.1)) == [])
     #expect(gesture.pendingFinishDue == at(1.6))
     #expect(gesture.pendingFinishExpired(at: at(1.59)) == [])
@@ -56,57 +59,44 @@ private func at(_ seconds: TimeInterval) -> Date { gestureEpoch.addingTimeInterv
 
 @Test func confirmingSecondTapSendsDeferredStop() {
     var gesture = HotkeyGesture(autoSend: false, doubleTapWindow: 0.5)
-    _ = gesture.fnDown(at: at(0), controlHeld: false)
+    _ = gesture.fnDown(at: at(0))
     _ = gesture.fnUp(at: at(0.1))
-    _ = gesture.fnDown(at: at(1), controlHeld: false)
+    _ = gesture.fnDown(at: at(1))
     _ = gesture.fnUp(at: at(1.1))
     #expect(gesture.pendingFinishDue == at(1.6))
 
-    #expect(gesture.fnDown(at: at(1.25), controlHeld: false) == [])
+    #expect(gesture.fnDown(at: at(1.25)) == [])
     #expect(gesture.pendingFinishDue == nil)
     #expect(gesture.fnUp(at: at(1.35)) == [.finish(true)])
 }
 
-@Test func threeQuickTapsBecomeSmartDictationGesture() {
-    var gesture = HotkeyGesture(autoSend: true)
-    #expect(gesture.fnDown(at: at(0), controlHeld: false) == [.start])
+@Test func rapidThirdTapRespectsAutoSendCooldownThenStartsNormalDictation() {
+    var gesture = HotkeyGesture(autoSend: true, doubleTapWindow: 0.5)
+    #expect(gesture.fnDown(at: at(0)) == [.start])
     _ = gesture.fnUp(at: at(0.08))
-    _ = gesture.fnDown(at: at(0.22), controlHeld: false)
-    #expect(gesture.fnUp(at: at(0.3)) == [.finish(true)])
-    // This press is inside the auto-send cooldown, but the tap rhythm must win.
-    #expect(gesture.fnDown(at: at(0.48), controlHeld: false) == [.tripleTap])
+    _ = gesture.fnDown(at: at(0.22))
+    #expect(gesture.fnUp(at: at(0.3)) == [.finish(false)])
+
+    // Inside the auto-send cooldown, a stray third tap is swallowed rather than
+    // entering any alternate mode or starting a recording early.
+    #expect(gesture.fnDown(at: at(0.48)) == [])
+    #expect(!gesture.active)
+
+    // Once the cooldown expires, the next tap starts normal dictation.
+    #expect(gesture.fnDown(at: at(0.85)) == [.start])
     #expect(gesture.active)
-}
-
-@Test func controlChordStartsSmartDictation() {
-    var gesture = HotkeyGesture(autoSend: true)
-    #expect(gesture.fnDown(at: at(0), controlHeld: true) == [.chord])
-}
-
-@Test func controlJoiningHeldFnEngagesSmartDictation() {
-    var gesture = HotkeyGesture(autoSend: true)
-    _ = gesture.fnDown(at: at(0), controlHeld: false)
-    #expect(gesture.controlDown(at: at(0.2)) == [.chordEngaged])
 }
 
 @Test func typingAfterStarterTapDoesNotCancelButKeyWhileHeldDoes() {
     var gesture = HotkeyGesture(autoSend: true)
-    _ = gesture.fnDown(at: at(0), controlHeld: false)
+    _ = gesture.fnDown(at: at(0))
     _ = gesture.fnUp(at: at(0.1))
     #expect(gesture.cancelKey() == [])
     #expect(gesture.active)
 
-    _ = gesture.fnDown(at: at(1), controlHeld: false)
+    _ = gesture.fnDown(at: at(1))
     #expect(gesture.cancelKey() == [.cancel])
     #expect(!gesture.active)
-}
-
-@Test func externalCapturePressFinishesWithoutStarting() {
-    var gesture = HotkeyGesture(autoSend: true)
-    gesture.externalCapture = true
-    #expect(gesture.fnDown(at: at(0), controlHeld: false) == [])
-    #expect(gesture.active)
-    #expect(gesture.fnUp(at: at(0.1)) == [.finish(true)])
 }
 
 @Test func shortMissedReleaseKeepsRecordingFromPhysicalUpTime() {
@@ -114,7 +104,7 @@ private func at(_ seconds: TimeInterval) -> Date { gestureEpoch.addingTimeInterv
     // recorder start. The state machine receives the physical-up timestamp; using the
     // much later reconciliation time would cross tapMax and falsely finish push-to-talk.
     var gesture = HotkeyGesture(autoSend: true, tapMax: 0.45)
-    #expect(gesture.fnDown(at: at(0), controlHeld: false) == [.start])
+    #expect(gesture.fnDown(at: at(0)) == [.start])
     #expect(gesture.fnUpMissed(physicalUpAt: at(0.42)) == [])
     #expect(gesture.active)
     #expect(!gesture.fnIsDown)
@@ -122,14 +112,14 @@ private func at(_ seconds: TimeInterval) -> Date { gestureEpoch.addingTimeInterv
 
 @Test func longMissedReleaseStillFinishesPushToTalk() {
     var gesture = HotkeyGesture(autoSend: true, tapMax: 0.45)
-    #expect(gesture.fnDown(at: at(0), controlHeld: false) == [.start])
+    #expect(gesture.fnDown(at: at(0)) == [.start])
     #expect(gesture.fnUpMissed(physicalUpAt: at(0.8)) == [.finish(false)])
     #expect(!gesture.active)
 }
 
 @Test func abortCaptureClearsActivePressAndIgnoresTheRelease() {
     var gesture = HotkeyGesture(autoSend: true)
-    #expect(gesture.fnDown(at: at(0), controlHeld: false) == [.start])
+    #expect(gesture.fnDown(at: at(0)) == [.start])
     gesture.abortCapture()
     #expect(!gesture.active)
     #expect(!gesture.fnIsDown)
@@ -138,9 +128,9 @@ private func at(_ seconds: TimeInterval) -> Date { gestureEpoch.addingTimeInterv
 
 @Test func abortCaptureCancelsDeferredFinish() {
     var gesture = HotkeyGesture(autoSend: false, doubleTapWindow: 0.5)
-    _ = gesture.fnDown(at: at(0), controlHeld: false)
+    _ = gesture.fnDown(at: at(0))
     _ = gesture.fnUp(at: at(0.1))
-    _ = gesture.fnDown(at: at(1), controlHeld: false)
+    _ = gesture.fnDown(at: at(1))
     #expect(gesture.fnUp(at: at(1.1)) == [])
     #expect(gesture.pendingFinishDue == at(1.6))
 
@@ -151,23 +141,66 @@ private func at(_ seconds: TimeInterval) -> Date { gestureEpoch.addingTimeInterv
     #expect(gesture.pendingFinishExpired(at: at(1.6)) == [])
 }
 
-@Test func abortCapturePreservesPriorTapRhythm() {
-    // The two quick releases remain facts about the user's tap rhythm even if capture
-    // ownership is aborted/reset. They can therefore still complete the triple-tap
-    // rhythm; abort must not behave like a whole-history reset.
-    var gesture = HotkeyGesture(autoSend: true)
-    #expect(gesture.fnDown(at: at(0), controlHeld: false) == [.start])
+@Test func abortCapturePreservesAutoSendCooldown() {
+    var gesture = HotkeyGesture(autoSend: true, doubleTapWindow: 0.5)
+    #expect(gesture.fnDown(at: at(0)) == [.start])
     #expect(gesture.fnUp(at: at(0.08)) == [])
-    #expect(gesture.fnDown(at: at(0.22), controlHeld: false) == [])
-    #expect(gesture.fnUp(at: at(0.3)) == [.finish(true)])
+    #expect(gesture.fnDown(at: at(0.22)) == [])
+    #expect(gesture.fnUp(at: at(0.3)) == [.finish(false)])
 
     gesture.abortCapture()
-    #expect(gesture.fnDown(at: at(0.48), controlHeld: false) == [.tripleTap])
+    #expect(gesture.fnDown(at: at(0.48)) == [])
+    #expect(gesture.fnDown(at: at(0.85)) == [.start])
 }
 
 @Test func missedReleaseFallbackWithoutPhysicalTimeRemainsAConservativeTap() {
     var gesture = HotkeyGesture(autoSend: true, tapMax: 0.45)
-    #expect(gesture.fnDown(at: at(0), controlHeld: false) == [.start])
+    #expect(gesture.fnDown(at: at(0)) == [.start])
     #expect(gesture.fnUpMissed() == [])
     #expect(gesture.active)
+}
+
+@Test func fnFlagsChangedDownWithStalePreEventKeyStateIsStillDown() {
+    // Inside a session event tap, CGEventSource.keyState still reflects the pre-event
+    // state (false on fn-down). A clear maskSecondaryFn=true outside the phantom window
+    // must be classified as .down.
+    #expect(FnEventInterpreter.interpret(
+        flaggedDown: true,
+        physicallyDown: false,
+        logicalFnIsDown: false,
+        sinceLastFnUp: 5.0
+    ) == .down)
+}
+
+@Test func fnFlagsChangedUpWithStalePreEventKeyStateNeverBecomesSecondDown() {
+    // Regression for the 0 ms bounce bug: inside a session event tap on fn-up,
+    // flaggedDown is false while pre-event keyState is still true. Whether or not the
+    // watchdog already reconciled press #1, flaggedDown=false must ALWAYS be .up.
+    #expect(FnEventInterpreter.interpret(
+        flaggedDown: false,
+        physicallyDown: true,
+        logicalFnIsDown: true,
+        sinceLastFnUp: 5.0
+    ) == .up)
+    #expect(FnEventInterpreter.interpret(
+        flaggedDown: false,
+        physicallyDown: true,
+        logicalFnIsDown: false,
+        sinceLastFnUp: 0.04
+    ) == .up)
+}
+
+@Test func phantomDuplicateDownRightAfterReleaseIsSuppressedButFastSecondTapPasses() {
+    #expect(FnEventInterpreter.interpret(
+        flaggedDown: true,
+        physicallyDown: false,
+        logicalFnIsDown: false,
+        sinceLastFnUp: 0.015
+    ) == .phantomDown)
+    #expect(FnEventInterpreter.interpret(
+        flaggedDown: true,
+        physicallyDown: false,
+        logicalFnIsDown: false,
+        sinceLastFnUp: 0.12
+    ) == .down)
 }

@@ -63,16 +63,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
     private var sendOnNextPaste = false
     private var lastPastedText: String?
-    /// Command Mode (Apple Intelligence): menu-started capture that rewrites the
-    /// current selection instead of pasting dictation. `pendingCommandSelection`
-    /// holds the text grabbed before recording began.
-    private var commandMode = false
-    private var pendingCommandSelection: String?
-    /// Smart Dictation (triple-tap fn): a normal dictation whose transcript gets a
-    /// local LLM cleanup pass before pasting. The model pre-warms while the user
-    /// speaks so the pass overlaps nothing.
-    private var smartDictation = false
-    /// Streaming preview: while a normal dictation records, re-decode the in-progress
+    /// Streaming preview: while a dictation records, re-decode the in-progress
     /// audio several times a second and show the newest words in PartialHUD. Cosmetic only —
     /// finish() still runs the authoritative final transcription. Decodes chain
     /// serially and skip while the final pass is running.
@@ -84,12 +75,11 @@ final class App: NSObject, NSApplicationDelegate {
     private var partialTail: Task<Void, Never>?
     private var partialBusy = false
     private var partialEpoch = 0
-    /// Triple-tap veto data: the hotkey detects the tap rhythm; the App confirms the
-    /// clip between tap1-2 wasn't real speech. Gesture clips contain fn-key clicks
-    /// (peak ~0.02-0.03) but no voice (speech peaks 0.1+), so the threshold sits at 0.08.
-    private var lastDictationSeconds: Double = .infinity
-    private var lastDictationPeak: Float = 1
-    private var lastDictationEnd = Date.distantPast
+    private var partialNextAllowedAt = Date.distantPast
+    private var partialSettledInSilence = false
+    private var partialLastDecodedTotalSamples = 0
+    private static let partialIntervalSeconds: TimeInterval = 0.55
+    private static let partialWindowSamples = 72_000  // 4.5 s at 16 kHz: plenty for 4 HUD words + overlap
     private var armedUntil = Date.distantPast
     private static let armedWindow: TimeInterval = 6  // double-tap fn this long after a paste re-sends + Enter
     var engineName = ""
@@ -128,70 +118,15 @@ final class App: NSObject, NSApplicationDelegate {
         overlay.level = { [recorder] in recorder.level }
         if CommandLine.arguments.contains("--demo") { runDemo() }
         hotkey.onStart = { [self] in startCapture() }
-        hotkey.onTripleTap = { [self] in
-            // The hotkey confirmed three rapid taps and already armed this press as the
-            // recording starter — a capture MUST begin either way. The veto below only
-            // decides Smart Dictation vs plain: the clip between tap1-2 must have been
-            // silence, or it was two quick dictations, not a gesture.
-            if !commandMode, RewriteEngine.isAvailable,
-               lastDictationSeconds < 1.6, lastDictationPeak < 0.08,
-               Date().timeIntervalSince(lastDictationEnd) < 1.6 {
-                smartDictation = true
-                overlay.smart = true
-                RewriteEngine.prewarm(prefix: RewriteEngine.cleanupInstructions)
-                log("smart dictation: triple-tap detected")
-            }
-            startCapture()
-        }
         hotkey.onCancel = { [self] in
-            if commandMode {
-                log("command mode cancelled by another key")
-                stopPartialStreaming()
-                _ = recorder.stop()
-                lastDictationSeconds = .infinity
-                lastDictationPeak = 1
-                commandMode = false
-                hotkey.externalCapture = false
-                pendingCommandSelection = nil
-                smartDictation = false
-                overlay.smart = false
-                overlay.show(.cancelled)
-                setStatus(readyStatus)
-                return
-            }
             log("cancelled by another key")
             stopPartialStreaming()
             _ = recorder.stop()
-            smartDictation = false
-            overlay.smart = false
-            lastDictationSeconds = .infinity
-            lastDictationPeak = 1
             resumeMedia()
             overlay.show(.cancelled)
         }
         hotkey.autoSend = autoSendEnter
-        hotkey.onChordEngaged = { [self] in
-            // fn-first chord: the dictation is already recording; just flag it smart.
-            guard !commandMode, !smartDictation, RewriteEngine.isAvailable else { return }
-            smartDictation = true
-            overlay.smart = true
-            RewriteEngine.prewarm(prefix: RewriteEngine.cleanupInstructions)
-            log("smart dictation: fn+control chord (fn first)")
-        }
-        hotkey.onChord = { [self] in
-            // fn+Control: explicit Smart Dictation — no silence veto needed, the
-            // chord IS the intent. Degrades to plain dictation without Apple Intelligence.
-            if !commandMode, RewriteEngine.isAvailable {
-                smartDictation = true
-                overlay.smart = true
-                RewriteEngine.prewarm(prefix: RewriteEngine.cleanupInstructions)
-                log("smart dictation: fn+control chord")
-            }
-            startCapture()
-        }
-        hotkey.onFinish = { [self] send in
-            if commandMode { finishCommand() } else { finish(send: send) }
-        }
+        hotkey.onFinish = { [self] send in finish(send: send) }
 
         requestPermissions()
         Task { await loadModel() }
@@ -225,16 +160,13 @@ final class App: NSObject, NSApplicationDelegate {
         created.show()
     }
 
-    /// Shared capture start for fn taps and the triple-tap gesture: the mic must be
-    /// live the instant fn goes down, so recording starts immediately and media pausing
-    /// runs concurrently (it used to gate recorder.start behind up-to-0.35 s of Now
+    /// Starts microphone capture immediately on fn-down while media pausing runs
+    /// concurrently (it used to gate recorder.start behind up-to-0.35 s of Now
     /// Playing queries — fine for hold-fn, deadly for taps).
     private func startCapture() {
         log("fn down (model ready: \(ready), mic: \(AVCaptureDevice.authorizationStatus(for: .audio).rawValue))")
         guard ready else {
             hotkey.captureStartFailed()
-            smartDictation = false
-            overlay.smart = false
             setStatus("Model still loading…")
             overlay.show(.cancelled)
             return
@@ -244,8 +176,6 @@ final class App: NSObject, NSApplicationDelegate {
             overlay.show(.listening)
         } catch {
             hotkey.captureStartFailed()
-            smartDictation = false
-            overlay.smart = false
             log("recorder start failed: \(error.localizedDescription)")
             setStatus("Mic error: \(error.localizedDescription)")
             overlay.show(.cancelled)
@@ -268,54 +198,77 @@ final class App: NSObject, NSApplicationDelegate {
         startPartialStreaming()
     }
 
-    /// Kicks the sub-second partial-decode cadence for the current recording. Re-armed on
+    /// Kicks the partial-decode cadence for the current recording. Re-armed on
     /// every capture start; stopped by stopPartialStreaming on finish/cancel.
     private func startPartialStreaming() {
         stopPartialStreaming()
-        partialTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+        partialNextAllowedAt = Date.distantPast
+        partialSettledInSilence = false
+        partialLastDecodedTotalSamples = 0
+        partialTimer = Timer.scheduledTimer(withTimeInterval: Self.partialIntervalSeconds, repeats: true) { [weak self] _ in
             self?.partialTick()
         }
-        partialTimer?.tolerance = 0.05
+        partialTimer?.tolerance = 0.08
     }
 
     private func stopPartialStreaming() {
         partialTimer?.invalidate()
         partialTimer = nil
         partialEpoch += 1
+        partialNextAllowedAt = Date.distantPast
+        partialSettledInSilence = false
+        partialLastDecodedTotalSamples = 0
         partialHUD.hide()
     }
 
-    /// One streaming step: snapshot the in-progress audio and queue a decode behind
-    /// any partial still running. Clean-model only — the Bark fallback stays batch.
-    /// Stale results are dropped via partialEpoch so a decode from a previous
-    /// recording can never overwrite a new dictation's preview.
+    /// One streaming step: snapshot only the trailing 4.5 s window and queue a decode
+    /// behind any partial still running. Clean-model only — the Bark fallback stays batch.
+    /// Skips redundant decodes during silence (after one settle pass) and backs off briefly
+    /// if the ANE is loaded, so partial previews never saturate the engine or stall fn-up.
     private func partialTick() {
-        guard recorder.isRecording, !commandMode, !transcriptionInFlight,
+        guard recorder.isRecording, !transcriptionInFlight,
               !partialBusy, let transcriber = cleanTranscriber else { return }
+        let now = Date()
+        guard now >= partialNextAllowedAt else { return }
+        let voiceActive = recorder.hasRecentVoiceActivity(within: 1.5, now: now)
+        if voiceActive {
+            partialSettledInSilence = false
+        } else if partialSettledInSilence {
+            return  // already caught the last words before the pause; stay idle until speech resumes
+        }
         let epoch = partialEpoch
-        let audio = recorder.snapshot()
-        guard audio.count > 4800 else { return }  // under ~0.3 s: nothing worth decoding
+        let (previewAudio, totalSamples) = recorder.tailSnapshot(maxSamples: Self.partialWindowSamples)
+        guard totalSamples > 4800, totalSamples > partialLastDecodedTotalSamples else { return }
         partialBusy = true
-        // The HUD only displays the newest few words, so re-decoding the whole dictation
-        // would make preview latency and cost grow with recording length for no visual benefit.
-        // A rolling seven-second tail keeps the preview cheap and constant-latency; the final
-        // transcription still uses the complete capture.
-        let previewAudio = Array(audio.suffix(min(audio.count, 112_000)))
+        partialLastDecodedTotalSamples = totalSamples
+        if !voiceActive { partialSettledInSilence = true }
         let previous = partialTail
         partialTail = Task { [self] in
             _ = await previous?.result
             defer { Task { @MainActor in self.partialBusy = false } }
+            // Re-check before invoking Core ML so a just-finished dictation never waits
+            // on a stale preview decode that cannot be shown anyway.
+            let stillCurrent = await MainActor.run { [self] in
+                epoch == partialEpoch && recorder.isRecording && !transcriptionInFlight
+            }
+            guard stillCurrent else { return }
             do {
                 let decodeStart = Date()
                 let result = try await transcriber.transcribeDetailed(previewAudio)
                 let raw = result.text
-                let decodeMilliseconds = Date().timeIntervalSince(decodeStart) * 1000
-                if decodeMilliseconds > 350 {
-                    log("partial decode slow: \(Int(decodeMilliseconds)) ms for a \(previewAudio.count / 16000)s preview window")
+                let decodeSeconds = Date().timeIntervalSince(decodeStart)
+                let decodeMilliseconds = decodeSeconds * 1000
+                if decodeMilliseconds > 400 {
+                    log("partial decode slow: \(Int(decodeMilliseconds)) ms for a \(String(format: "%.1f", Double(previewAudio.count) / 16000))s preview window")
                 }
-                let text = DictationFormatter.format(Dictionary.apply(raw))
+                let text = DictationFormatter.format(Dictionary.apply(DictationFormatter.normalizeAllCaps(raw)))
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 await MainActor.run { [self] in
+                    if decodeSeconds > 0.25 {
+                        // Back off when the ANE is contending with another workload so we
+                        // don't hammer it back-to-back.
+                        partialNextAllowedAt = Date().addingTimeInterval(min(1.5, decodeSeconds * 1.5))
+                    }
                     guard epoch == partialEpoch, recorder.isRecording, !text.isEmpty else { return }
                     partialHUD.show(
                         text,
@@ -392,13 +345,7 @@ final class App: NSObject, NSApplicationDelegate {
     func finish(send: Bool) {
         stopPartialStreaming()
         let audio = recorder.stop()
-        lastDictationSeconds = Double(audio.count) / 16000
-        lastDictationEnd = Date()
-        let wasSmart = smartDictation
-        smartDictation = false
-        overlay.smart = false
         let stats = recorder.lastStats
-        lastDictationPeak = stats.peak
         let epoch = mediaEpoch
         let secureInput = IsSecureEventInputEnabled()
         if secureInput { log("secure input active: skipping audio vault and recents for this dictation") }
@@ -436,7 +383,7 @@ final class App: NSObject, NSApplicationDelegate {
         }
         overlay.show(.transcribing)
         _ = transcribeAndDeliver(audio: audio, send: send, secureInput: secureInput,
-                                 epoch: epoch, saveToVault: true, llmCleanup: wasSmart)
+                                 epoch: epoch, saveToVault: true)
     }
 
     private func noteTranscriptionQueued() {
@@ -459,8 +406,7 @@ final class App: NSObject, NSApplicationDelegate {
     /// re-transcription); `vaultEntry` is retained because synthetic paste has no delivery acknowledgement.
     @discardableResult
     func transcribeAndDeliver(audio: [Float], send: Bool, secureInput: Bool, epoch: Int?,
-                              saveToVault: Bool, vaultEntry: AudioVault.Entry? = nil,
-                              llmCleanup: Bool = false) -> Task<Void, Never> {
+                              saveToVault: Bool, vaultEntry: AudioVault.Entry? = nil) -> Task<Void, Never> {
         noteTranscriptionQueued()
         let previous = transcriptionTail
         let task = Task { [self] in
@@ -486,33 +432,25 @@ final class App: NSObject, NSApplicationDelegate {
                 } else if let barkTranscriber {
                     raw = try await Task.detached(priority: .userInitiated) { try barkTranscriber.transcribe(audio) }.value
                 } else { raw = "" }
-                let formatted = DictationFormatter.format(Dictionary.apply(raw))
+                let formatted = DictationFormatter.format(Dictionary.apply(DictationFormatter.normalizeAllCaps(raw)))
                 // Whole-utterance snippet trigger ("snippet <name>") expands to canned
                 // text. Matched on the formatted text BEFORE SpokenCommands.parse —
                 // otherwise a trigger ending in "new line"/"period" etc. would have its
                 // tail eaten as a command and never match. Canned text skips command
-                // parsing and LLM cleanup.
+                // parsing.
                 let snippet = Snippets.match(formatted)
                 let parsed = snippet == nil ? SpokenCommands.parse(formatted) : nil
                 let shouldDiscard = parsed?.shouldDiscard ?? false
-                var text = snippet ?? parsed?.text ?? formatted
+                let finalText = snippet ?? parsed?.text ?? formatted
                 if snippet != nil { log("snippet expanded") }
-                log("transcribed \(text.count) chars in \(Int(Date().timeIntervalSince(started) * 1000)) ms (\(engineName))\(llmCleanup ? " [smart]" : "")")
-                // Smart Dictation: polish the transcript with the on-device LLM. Any
-                // failure falls back to the raw transcript — cleanup is best-effort.
-                if llmCleanup, snippet == nil, !shouldDiscard, !text.isEmpty {
-                    let cleanStart = Date()
-                    if let cleaned = await RewriteEngine.cleanup(text) {
-                        log("cleanup: \(text.count) -> \(cleaned.count) chars in \(Int(Date().timeIntervalSince(cleanStart) * 1000)) ms")
-                        text = cleaned
-                    } else {
-                        log("cleanup unavailable; pasting raw transcript")
-                    }
-                }
-                let finalText = text
+                log("transcribed \(finalText.count) chars in \(Int(Date().timeIntervalSince(started) * 1000)) ms (\(engineName))")
                 await MainActor.run { [self] in
                     if let epoch { resumeMedia(epoch: epoch) }
-                    let enter = send || sendOnNextPaste || (autoSendEnter && AppRules.allowsSend())
+                    let appAllowsSend = AppRules.allowsSend()
+                    let enter = send || sendOnNextPaste || (autoSendEnter && appAllowsSend)
+                    if !enter, autoSendEnter, !appAllowsSend {
+                        log("app-rules: paste-only for \(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown")")
+                    }
                     sendOnNextPaste = false
                     if shouldDiscard {
                         log("discarded by spoken command")
@@ -546,98 +484,6 @@ final class App: NSObject, NSApplicationDelegate {
         }
         transcriptionTail = task
         return task
-    }
-
-    /// Command Mode: capture a spoken command for the current selection, then let
-    /// Apple's on-device model rewrite it. The selection is read BEFORE recording so a
-    /// missing selection fails fast; the fn tap that stops the capture is routed by
-    /// `hotkey.externalCapture` so it can't start a normal dictation.
-    @objc func commandSelection() {
-        Task { @MainActor in
-            guard RewriteEngine.isAvailable else {
-                setStatus("Apple Intelligence isn't available on this Mac")
-                return
-            }
-            guard ready, !commandMode, !recorder.isRecording else { return }
-            guard !IsSecureEventInputEnabled() else {
-                setStatus("Command Mode is off in password fields")
-                return
-            }
-            guard let selection = await SelectionText.read(),
-                  !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                setStatus("Select some text first, then run Command Selection")
-                return
-            }
-            do {
-                try recorder.start()
-            } catch {
-                setStatus("Mic error: \(error.localizedDescription)")
-                return
-            }
-            pendingCommandSelection = selection
-            commandMode = true
-            hotkey.externalCapture = true
-            overlay.show(.listening)
-            RewriteEngine.prewarm()
-            setStatus("Command mode — say what to do, tap fn to finish")
-        }
-    }
-
-    private func finishCommand() {
-        stopPartialStreaming()
-        let audio = recorder.stop()
-        commandMode = false
-        hotkey.externalCapture = false
-        overlay.smart = false
-        lastDictationSeconds = .infinity
-        lastDictationPeak = 1
-        let selection = pendingCommandSelection
-        pendingCommandSelection = nil
-        guard audio.count > 1600, let cleanTranscriber, let selection else {
-            overlay.show(.hidden)
-            setStatus(readyStatus)
-            return
-        }
-        overlay.show(.transcribing)
-        noteTranscriptionQueued()
-        let previous = transcriptionTail
-        transcriptionTail = Task { [self] in
-            defer { self.noteTranscriptionCompleted() }
-            // Same ordering as transcribeAndDeliver: AsrManager isn't documented
-            // reentrant, so wait for earlier final and partial decodes to drain.
-            _ = await previous?.result
-            _ = await partialTail?.result
-            do {
-                let sttStart = Date()
-                let raw = try await cleanTranscriber.transcribe(audio)
-                let command = DictationFormatter.format(Dictionary.apply(raw))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !command.isEmpty else {
-                    await MainActor.run { overlay.show(.hidden); setStatus(readyStatus) }
-                    return
-                }
-                log("command: \(command.count) chars (stt \(Int(Date().timeIntervalSince(sttStart) * 1000)) ms)")
-                let llmStart = Date()
-                let rewritten = try await RewriteEngine.rewriteChecked(selection, command: command)
-                log("rewrite: \(selection.count) -> \(rewritten.count) chars in \(Int(Date().timeIntervalSince(llmStart) * 1000)) ms")
-                await MainActor.run { [self] in
-                    guard !rewritten.isEmpty else {
-                        overlay.show(.hidden)
-                        setStatus("Rewrite came back empty")
-                        return
-                    }
-                    Paster.paste(rewritten)
-                    overlay.show(.pasted)
-                    setStatus("Rewritten — it replaced your selection")
-                }
-            } catch {
-                log("command mode failed: \(error.localizedDescription)")
-                await MainActor.run { [self] in
-                    overlay.show(.hidden)
-                    setStatus("Command failed: \(error.localizedDescription)")
-                }
-            }
-        }
     }
 
     /// `--demo`: loops the overlay with a speech-like fake level (listen, paste, listen, cancel) so it can be seen without talking.
@@ -702,9 +548,6 @@ final class App: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "Edit App Rules…", action: #selector(editAppRules), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Show Onboarding…", action: #selector(showOnboarding), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Add Selection to Dictionary…", action: #selector(addSelectionToDictionary), keyEquivalent: ""))
-        let commandItem = NSMenuItem(title: "Command Selection… (Apple Intelligence)", action: #selector(commandSelection), keyEquivalent: "")
-        commandItem.isEnabled = RewriteEngine.isAvailable
-        menu.addItem(commandItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Buddadawg", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         for item in menu.items where item.action != nil { item.target = item.action == #selector(NSApplication.terminate(_:)) ? nil : self }

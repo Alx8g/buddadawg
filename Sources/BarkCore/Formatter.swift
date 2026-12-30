@@ -19,10 +19,24 @@ public enum DictationFormatter {
     public static func format(_ text: String) -> String {
         var s = replace(whitespaceRun, in: text, with: " ")
             .trimmingCharacters(in: .whitespaces)
+        s = normalizeAllCaps(s)
         s = replace(spaceBeforePunct, in: s, with: "$1")
         s = convertNumbers(s)
         s = capitalise(s)
         return s
+    }
+
+    /// Folds an accidental all-caps dictation (at least 4 words and 20 letters, with no
+    /// lowercase letters at all) to lowercase so sentence capitalisation can restore
+    /// normal casing. Short phrases and acronyms ("SSH", "API", "OK GO") stay untouched.
+    public static func normalizeAllCaps(_ text: String) -> String {
+        var letters = 0
+        for ch in text where ch.isLetter {
+            if ch.isLowercase { return text }
+            letters += 1
+        }
+        guard letters >= 20, text.split(whereSeparator: \.isWhitespace).count >= 4 else { return text }
+        return text.lowercased()
     }
 
     // MARK: - Capitals
