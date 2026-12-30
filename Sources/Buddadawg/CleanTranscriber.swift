@@ -24,15 +24,20 @@ final class CleanTranscriber {
         return try await asr.transcribe(padded, decoderState: &state)
     }
 
-    /// 16 kHz mono samples in, cleaned text out. A fresh decoder state per dictation.
-    /// FluidAudio rejects clips under 300 ms; zero-pad short captures (a quick "yes")
-    /// rather than dropping them.
-    func transcribe(_ samples: [Float]) async throws -> String {
+    /// 16 kHz mono samples in, cleaned text + ASR confidence out. A fresh decoder state
+    /// per dictation. FluidAudio rejects clips under 300 ms; zero-pad short captures
+    /// (a quick "yes") rather than dropping them.
+    func transcribeWithConfidence(_ samples: [Float]) async throws -> (text: String, confidence: Float) {
         let result = try await transcribeDetailed(samples)
         // Bark emits <unk> where training text had a quotation mark; current FluidAudio drops it,
         // but strip defensively so a tag can never reach the clipboard.
-        return result.text
+        let cleaned = result.text
             .replacingOccurrences(of: "<unk>", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned, result.confidence)
+    }
+
+    func transcribe(_ samples: [Float]) async throws -> String {
+        try await transcribeWithConfidence(samples).text
     }
 }

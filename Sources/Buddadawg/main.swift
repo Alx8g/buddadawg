@@ -381,9 +381,18 @@ final class App: NSObject, NSApplicationDelegate {
             }
             return
         }
+        // Drop silent tap-tap captures (room tone / mechanical key clicks) before saving
+        // to the vault or running ASR, where Bark Clean otherwise hallucinates "Okay.".
+        let speech = SpeechActivity.analyze(audio)
+        guard speech.hasSpeech else {
+            log("no speech detected (peak \(String(format: "%.4f", speech.peak)), max \(String(format: "%.1f", speech.maxWindowDB)) dB, dyn \(String(format: "%.1f", speech.dynamicRangeDB)) dB); ignoring")
+            resumeMedia(epoch: epoch)
+            overlay.show(.hidden)
+            return
+        }
         overlay.show(.transcribing)
         _ = transcribeAndDeliver(audio: audio, send: send, secureInput: secureInput,
-                                 epoch: epoch, saveToVault: true)
+                                 epoch: epoch, saveToVault: true, speechAnalysis: speech)
     }
 
     private func noteTranscriptionQueued() {
@@ -406,7 +415,8 @@ final class App: NSObject, NSApplicationDelegate {
     /// re-transcription); `vaultEntry` is retained because synthetic paste has no delivery acknowledgement.
     @discardableResult
     func transcribeAndDeliver(audio: [Float], send: Bool, secureInput: Bool, epoch: Int?,
-                              saveToVault: Bool, vaultEntry: AudioVault.Entry? = nil) -> Task<Void, Never> {
+                              saveToVault: Bool, vaultEntry: AudioVault.Entry? = nil,
+                              speechAnalysis: SpeechActivity.Analysis? = nil) -> Task<Void, Never> {
         noteTranscriptionQueued()
         let previous = transcriptionTail
         let task = Task { [self] in
@@ -427,11 +437,29 @@ final class App: NSObject, NSApplicationDelegate {
             let started = Date()
             do {
                 let raw: String
+                let confidence: Float?
                 if let cleanTranscriber {
-                    raw = try await cleanTranscriber.transcribe(audio)
+                    let result = try await cleanTranscriber.transcribeWithConfidence(audio)
+                    raw = result.text
+                    confidence = result.confidence
                 } else if let barkTranscriber {
                     raw = try await Task.detached(priority: .userInitiated) { try barkTranscriber.transcribe(audio) }.value
-                } else { raw = "" }
+                    confidence = nil
+                } else {
+                    raw = ""
+                    confidence = nil
+                }
+                if let confidence, let analysis = speechAnalysis,
+                   SpeechActivity.isLikelyHallucination(text: raw, confidence: confidence, analysis: analysis) {
+                    log("dropped low-confidence hallucination (conf \(String(format: "%.2f", confidence)), peak \(String(format: "%.4f", analysis.peak)), \(raw.count) chars)")
+                    await MainActor.run { [self] in
+                        if let epoch { resumeMedia(epoch: epoch) }
+                        sendOnNextPaste = false
+                        overlay.show(.hidden)
+                        setStatus(readyStatus)
+                    }
+                    return
+                }
                 let formatted = DictationFormatter.format(Dictionary.apply(DictationFormatter.normalizeAllCaps(raw)))
                 // Whole-utterance snippet trigger ("snippet <name>") expands to canned
                 // text. Matched on the formatted text BEFORE SpokenCommands.parse —
